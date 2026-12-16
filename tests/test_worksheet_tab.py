@@ -174,3 +174,17 @@ def test_set_target_runs_after_databases_load(env):
     wait(lambda: backend.queried == ["db2"])
     idle(tab)
     assert tab.current_database() == "db2"
+
+
+def test_cancel_frees_ui_immediately_and_ignores_late_result(env):
+    tab, backend, _ = env
+    backend.gate = threading.Event()  # simulates a blocking SDK call that ignores cancellation
+    tab.run()
+    assert tab.is_busy()
+    tab.cancel()
+    assert not tab.is_busy()
+    assert "Cancelled" in tab.results.status_label.text()
+    backend.gate.set()
+    QTest.qWait(200)
+    assert tab.results.rows() == []
+    assert "Cancelled" in tab.results.status_label.text()

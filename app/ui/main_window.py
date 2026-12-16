@@ -452,6 +452,11 @@ class MainWindow(QMainWindow):
                 )
                 if answer != QMessageBox.Yes:
                     return
+            if self._has_pending_edits(tab) and QMessageBox.question(
+                self, "Close Worksheet", f"Discard unsaved cell edits in '{tab.worksheet.name}'?",
+                QMessageBox.Yes | QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
             if not self._persist_on_close(tab, index):
                 return
             tab.shutdown()
@@ -461,12 +466,23 @@ class MainWindow(QMainWindow):
         if self.tabs.count() == 0:
             self._new_worksheet()
 
+    @staticmethod
+    def _has_pending_edits(tab) -> bool:
+        results = getattr(tab, "results", None)
+        return bool(results is not None and results.has_pending_edits())
+
+    def _confirm_lose(self, tab: WorksheetTab) -> bool:
+        return QMessageBox.question(
+            self, "Close Worksheet",
+            f"Could not save '{tab.worksheet.name}'. Close anyway and lose changes?",
+            QMessageBox.Yes | QMessageBox.No,
+        ) == QMessageBox.Yes
+
     def _persist_on_close(self, tab: WorksheetTab, index: int) -> bool:
         """Save or discard per worksheet kind; returns False if the close was cancelled."""
         try:
             if tab.worksheet.name != "Untitled":
-                tab.save_now()
-                return True
+                return tab.save_now() or self._confirm_lose(tab)
             if not tab.text().strip():
                 self.storage.delete_worksheet(tab.worksheet.id)
                 return True
@@ -480,7 +496,8 @@ class MainWindow(QMainWindow):
             if box == QMessageBox.Save:
                 if not self._prompt_name(tab):
                     return False
-                tab.save_now()
+                if not tab.save_now() and not self._confirm_lose(tab):
+                    return False
             else:
                 self.storage.delete_worksheet(tab.worksheet.id)
         except OSError as e:
@@ -488,11 +505,33 @@ class MainWindow(QMainWindow):
         return True
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        for tab in self._tabs():
-            try:
-                tab.save_now()
-            except Exception:  # noqa: BLE001
-                pass
+        tabs = self._tabs()
+        try:
+            pending = [t.worksheet.name for t in tabs if self._has_pending_edits(t)]
+            if pending and QMessageBox.question(
+                self, "Close", "Discard unsaved cell edits in: " + ", ".join(f"'{n}'" for n in pending) + "?",
+                QMessageBox.Yes | QMessageBox.No,
+            ) != QMessageBox.Yes:
+                event.ignore()
+                return
+            failed = []
+            for tab in tabs:
+                try:
+                    ok = tab.save_now()
+                except Exception:  # noqa: BLE001
+                    ok = False
+                if not ok:
+                    failed.append(tab.worksheet.name)
+            if failed and QMessageBox.question(
+                self, "Close", "Could not save: " + ", ".join(f"'{n}'" for n in failed)
+                + ". Close anyway and lose changes?",
+                QMessageBox.Yes | QMessageBox.No,
+            ) != QMessageBox.Yes:
+                event.ignore()
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        for tab in tabs:
             try:
                 tab.shutdown()
             except Exception:  # noqa: BLE001

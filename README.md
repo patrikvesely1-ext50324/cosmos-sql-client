@@ -19,6 +19,21 @@ Data Explorer UI won't let you.
 - UPDATE and DELETE are a custom syntax (Cosmos SQL doesn't support
   either): they run a SELECT to find matching documents, show a preview,
   ask for confirmation, then apply point replace/delete calls per document.
+- Queries run in the background, so the UI stays responsive. After 500 ms
+  a progress bar shows the elapsed time, live RU and documents read, and a
+  Cancel button (or Esc). Cancelling a read-only query frees the UI at once.
+  Cancelling an UPDATE/DELETE stops after the current document.
+- Query statistics for every statement (the "Statistics" view): request
+  charge (RU), round trips, documents read/written/deleted, documents the
+  server scanned, and elapsed time.
+- In-place editing (like DBeaver): after a `SELECT *` that returns full
+  documents, double-click a cell (or press F2; Return on macOS), edit it, then click "Save
+  changes". Each row is saved with a replace that checks its `_etag`, so a
+  document changed by someone else is not overwritten. `id`, system fields
+  (`_*`) and partition key fields can't be edited.
+- Worksheets autosave after 5 seconds without typing (including Untitled
+  ones, which are restored on the next launch). When you close an Untitled
+  worksheet, you can still save it under a name or discard it.
 
 ## Syntax
 
@@ -81,4 +96,7 @@ pytest
 Connection metadata lives in `connections.json`; account keys are stored
 via the `keyring` package (Keychain / Credential Manager / Secret
 Service). Worksheets are saved as `.sql` files under `worksheets/`,
-indexed by `worksheets.json`.
+indexed by `worksheets.json`. Files are written atomically. A corrupted
+JSON file is renamed to `*.corrupt-<timestamp>` and the app starts empty
+instead of crashing. Errors are logged to `cosmos-sql-client.log`. Native
+crash tracebacks go to `cosmos-sql-client-crash.log`.

@@ -13,8 +13,13 @@ Desktop SQL client for Azure Cosmos DB (SQL API), built with PySide6. See
 - `app/cosmos_backend.py` — Cosmos DB SDK wrapper (queries, point ops)
 - `app/sql_engine.py` — parses/executes the custom SELECT/UPDATE/DELETE syntax
 - `app/storage.py` — connection/worksheet persistence (JSON + keyring)
-- `app/worker.py` — background thread helper for non-blocking Cosmos calls
-- `tests/` — pytest suite (sql_engine, storage, app_context, cosmos_backend)
+- `app/worker.py` — `Worker` runs `fn(ctx, *args)` on a daemon thread and
+  delivers results through queued Qt signals. `ctx` (`TaskContext`)
+  provides stats, cancellation and progress reporting. Never touch widgets
+  from `fn`.
+- `app/query_stats.py` — `QueryStats` (RU, round trips, reads/writes/deletes)
+- `tests/` — pytest suite (sql_engine, storage, app_context, cosmos_backend,
+  worker, results_widget, worksheet_tab, main_window)
 - `pyproject.toml` — packaging (setuptools, Python >=3.9, `dev` extra);
   `run.sh` — activates `.venv` and launches the app
 - `app/ui/` — PySide6 widgets (main window, connection dialog, worksheet
@@ -37,7 +42,10 @@ and `pyproject.toml` — keep them in sync.
 ## Testing
 
 Run `pytest` (config in `pytest.ini`, `testpaths = tests`; install
-`requirements-dev.txt` first). Place new tests under `tests/`.
+`requirements-dev.txt` first). Place new tests under `tests/`. Qt tests need
+`QT_QPA_PLATFORM=offscreen` when no display is available. PySide's
+`QTest.qWait` doesn't release the GIL, so wait in short slices (or use a
+`QEventLoop`) to let worker threads run.
 
 ## Conventions
 

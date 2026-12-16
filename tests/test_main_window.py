@@ -21,6 +21,8 @@ class StubTab(QWidget):
         self._text = text
         self.busy = False
         self.calls = []
+        self.save_ok = True
+        self.results = type("R", (), {"pending": False, "has_pending_edits": lambda r: r.pending})()
 
     def text(self):
         return self._text
@@ -30,7 +32,7 @@ class StubTab(QWidget):
 
     def save_now(self):
         self.calls.append("save_now")
-        return True
+        return self.save_ok
 
     def shutdown(self):
         self.calls.append("shutdown")
@@ -163,3 +165,55 @@ def test_tree_error_retries_after_collapse(win, monkeypatch):
     assert _pump(lambda: item.child(0).text(0).startswith("Error: "))
     item.setExpanded(False)
     assert item.child(0).text(0) == "Loading..."
+
+
+def _answer(monkeypatch, answer):
+    asked = []
+
+    def q(parent, title, text, *a, **k):
+        asked.append(text)
+        return answer
+
+    monkeypatch.setattr(QMessageBox, "question", q)
+    return asked
+
+
+def test_failed_save_keeps_tab_when_user_declines(win, monkeypatch):
+    win._new_worksheet()
+    tab = win.tabs.widget(0)
+    tab.worksheet.name = "Named"
+    tab.save_ok = False
+    asked = _answer(monkeypatch, QMessageBox.No)
+    win._close_tab(0)
+    assert win.tabs.widget(0) is tab and "shutdown" not in tab.calls
+    assert "Could not save 'Named'" in asked[0]
+
+
+def test_pending_edits_prompt_cancel_keeps_tab(win, monkeypatch):
+    win._new_worksheet()
+    tab = win.tabs.widget(0)
+    tab.worksheet.name = "Named"
+    tab.results.pending = True
+    asked = _answer(monkeypatch, QMessageBox.No)
+    win._close_tab(0)
+    assert win.tabs.widget(0) is tab and tab.calls == []
+    assert asked == ["Discard unsaved cell edits in 'Named'?"]
+
+
+def test_close_event_ignored_on_cancel(win, monkeypatch):
+    from PySide6.QtGui import QCloseEvent
+
+    tab = win.tabs.widget(0)
+    cancelled = []
+    monkeypatch.setattr(mw, "cancel_all", lambda: cancelled.append(1))
+    tab.results.pending = True
+    _answer(monkeypatch, QMessageBox.No)
+    ev = QCloseEvent()
+    win.closeEvent(ev)
+    assert not ev.isAccepted() and not cancelled and tab.calls == []
+
+    tab.results.pending = False
+    tab.save_ok = False
+    ev = QCloseEvent()
+    win.closeEvent(ev)
+    assert not ev.isAccepted() and "shutdown" not in tab.calls

@@ -1,0 +1,3 @@
+PySide6>=6.10
+azure-cosmos>=4.7
+keyring>=25.0

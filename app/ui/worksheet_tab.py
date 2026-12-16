@@ -29,6 +29,7 @@ from app.sql_engine import (
     parse_update,
     plan_delete,
     plan_update,
+    resolve_subqueries,
     prepare_select_query,
     statement_at_cursor,
 )
@@ -392,6 +393,7 @@ class WorksheetTab(QWidget):
 
     def _plan(self, ctx, text: str, conn_id: str, database: str) -> dict:
         backend = self.app_context.get_backend(conn_id)
+        text = resolve_subqueries(backend, database, text, ctx=ctx)
         stype = detect_statement_type(text)
         if stype == StatementType.SELECT:
             container, query_text = prepare_select_query(text)

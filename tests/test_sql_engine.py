@@ -22,6 +22,7 @@ from app.sql_engine import (
     plan_delete,
     plan_update,
     prepare_select_query,
+    resolve_subqueries,
     set_nested,
     split_top_level,
 )
@@ -436,3 +437,148 @@ class TestApplyCancellationAndEtag:
         docs = [{"id": str(i)} for i in range(5)]
         assert apply_delete(backend, "db", "c", docs, ctx=self.Ctx(3)) == 3
         assert len(backend.deleted) == 3
+
+
+# ------------------------------------------------------------ subqueries
+class SubBackend:
+    def __init__(self, results):
+        self.results = results  # container -> rows (list of lists consumed in order or one list)
+        self.calls: list[tuple[str, str]] = []
+
+    def query_items(self, database, container, query_text, parameters=None, max_items=None, ctx=None):
+        self.calls.append((container, query_text))
+        rows = self.results[container]
+        if rows and isinstance(rows[0], list):
+            return rows.pop(0)
+        return rows
+
+
+def _resolve(results, text):
+    b = SubBackend(results)
+    return resolve_subqueries(b, "db", text), b
+
+
+class TestResolveSubqueries:
+    def test_user_example(self):
+        text = (
+            'select d.* from documents d where d.id in (select c.docId from document c '
+            'where c._type = "part" and c.part.metadataVersion = "0.0.1")'
+        )
+        out, b = _resolve({"document": [{"docId": "a"}, {"docId": "b"}]}, text)
+        assert b.calls[0][0] == "document"
+        assert 'd.id IN ("a", "b")' in out
+        assert out.startswith("select d.* from documents d where ")
+
+    def test_not_in_value_dedupe_numbers_null(self):
+        out, _ = _resolve({"c": [1, None, 1, "x", None]}, "SELECT * FROM t x WHERE x.k NOT IN (SELECT VALUE c.k FROM c)")
+        assert out.endswith('x.k NOT IN (1, null, "x")')
+
+    def test_no_subquery_unchanged(self):
+        text = "SELECT * FROM c WHERE c.a IN (1, 2) AND EXISTS(SELECT VALUE 1 FROM x IN c.t)"
+        out, b = _resolve({}, text)
+        assert out is text and not b.calls
+
+    def test_nested_innermost_first(self):
+        text = "SELECT * FROM a WHERE a.id IN (SELECT VALUE b.x FROM b WHERE b.y IN (SELECT VALUE c.z FROM c))"
+        out, bk = _resolve({"c": [7, 8], "b": ["p"]}, text)
+        assert [c for c, _ in bk.calls] == ["c", "b"]
+        assert "b.y IN (7, 8)" in bk.calls[1][1]
+        assert out.endswith('a.id IN ("p")')
+
+    def test_two_subqueries(self):
+        text = "SELECT * FROM a WHERE a.i IN (SELECT VALUE b.i FROM b) AND a.j NOT IN (SELECT VALUE c.j FROM c)"
+        out, _ = _resolve({"b": [1], "c": [2]}, text)
+        assert out.endswith("a.i IN (1) AND a.j NOT IN (2)")
+
+    def test_empty_result(self):
+        out, _ = _resolve({"b": [{}]}, "SELECT * FROM a WHERE a.i IN (SELECT b.i FROM b) AND a.n = 1")
+        assert out == "SELECT * FROM a WHERE false AND a.n = 1"
+        out, _ = _resolve({"b": []}, "SELECT * FROM a WHERE a.i NOT IN (SELECT VALUE b.i FROM b)")
+        assert out.endswith('WHERE IS_DEFINED(a.i)')
+        out, _ = _resolve({"b": []}, 'SELECT * FROM a WHERE x = 1 AND LOWER(a.p["q"][0]) IN (SELECT VALUE b.i FROM b)')
+        assert out == "SELECT * FROM a WHERE x = 1 AND false"
+
+    def test_empty_not_in_excludes_undefined_operand(self):
+        out, _ = _resolve({"b": []}, "DELETE FROM d WHERE d.parentId NOT IN (SELECT VALUE b.id FROM b)")
+        assert out == "DELETE FROM d WHERE IS_DEFINED(d.parentId)"
+
+    def test_empty_not_in_keeps_outer_not(self):
+        out, _ = _resolve({"b": []}, "SELECT * FROM a WHERE NOT(a.k) NOT IN (SELECT VALUE b.i FROM b)")
+        assert out == "SELECT * FROM a WHERE NOT IS_DEFINED((a.k))"
+
+    def test_empty_in_keeps_and_before_paren_operand(self):
+        out, _ = _resolve({"b": []}, "SELECT * FROM a WHERE x = 1 AND(a.k) IN (SELECT VALUE b.i FROM b)")
+        assert out == "SELECT * FROM a WHERE x = 1 AND false"
+
+    def test_string_literal_untouched(self):
+        text = "SELECT * FROM a WHERE a.s = 'x IN (SELECT VALUE b.i FROM b)'"
+        out, b = _resolve({}, text)
+        assert out == text and not b.calls
+
+    def test_native_from_in_untouched(self):
+        text = "SELECT * FROM a WHERE a.v IN (SELECT VALUE t FROM t IN a.tags)"
+        out, b = _resolve({}, text)
+        assert out == text and not b.calls
+
+    def test_multi_key_row_raises(self):
+        with pytest.raises(SqlEngineError, match="exactly one"):
+            _resolve({"b": [{"x": 1, "y": 2}]}, "SELECT * FROM a WHERE a.i IN (SELECT b.x, b.y FROM b)")
+
+    def test_hyphenated_container(self):
+        _, b = _resolve({"doc-type": [1]}, "SELECT * FROM a WHERE a.i IN (SELECT VALUE d.i FROM doc-type d)")
+        assert b.calls[0][0] == "doc-type"
+        assert "FROM ROOT d" in b.calls[0][1]
+
+
+# ------------------------------------------------------ array index paths --
+class TestArrayPaths:
+    STMT = ('update document d set d.parts[0].metadataVersion = "0.0.1" '
+            'where d.modelVersion = "0.1.16"')
+
+    def test_parse_user_statement(self):
+        parsed = parse_update(self.STMT)
+        assert parsed.assignments[0].field_path == ["parts", 0, "metadataVersion"]
+
+    def test_plan_update_sets_only_first_element(self):
+        doc = {"id": "a", "modelVersion": "0.1.16",
+               "parts": [{"metadataVersion": "0"}, {"metadataVersion": "1"}]}
+        rows = plan_update(FakeBackend([doc]), "db", parse_update(self.STMT))
+        new = rows[0].new_doc
+        assert new["parts"][0]["metadataVersion"] == "0.0.1"
+        assert new["parts"][1] == {"metadataVersion": "1"}
+        assert new["modelVersion"] == "0.1.16"
+        assert doc["parts"][0]["metadataVersion"] == "0"
+
+    def test_bracket_string_key(self):
+        a = parse_set_clause("d.parts[0].meta[\"v-1\"] = 'x=y', n['k'] = 1", "d")
+        assert a[0].field_path == ["parts", 0, "meta", "v-1"]
+        assert a[0].expr == "'x=y'"
+        assert a[1].field_path == ["n", "k"]
+        a = parse_set_clause('d.m["a=b"] = 1', "d")
+        assert a[0].field_path == ["m", "a=b"] and a[0].expr == "1"
+
+    def test_expression_reads_index(self):
+        doc = {"items": [{"price": 4}]}
+        assert evaluate_expression("d.items[0].price * 2", doc, "d") == 8
+        assert evaluate_expression("d.items[3].price", doc, "d") is None
+        assert evaluate_expression("items[0]['price']", doc) == 4
+
+    def test_empty_array_raises(self):
+        doc = {"id": "a", "modelVersion": "0.1.16", "parts": []}
+        with pytest.raises(SqlEngineError, match="ARRAY_LENGTH"):
+            plan_update(FakeBackend([doc]), "db", parse_update(self.STMT))
+
+    @pytest.mark.parametrize("field", ["parts[-1]", "parts[x]", "[0]", "parts[0", "a.[0]", "parts[0]x"])
+    def test_invalid_forms(self, field):
+        with pytest.raises(SqlEngineError):
+            parse_set_clause(f"{field} = 1")
+
+    def test_get_set_nested_index(self):
+        doc = {"a": [1, 2]}
+        assert get_nested(doc, ["a", 1]) == 2
+        assert get_nested(doc, ["a", 2]) is None
+        assert get_nested({"a": {}}, ["a", 0]) is None
+        set_nested(doc, ["a", 0], 9)
+        assert doc == {"a": [9, 2]}
+        with pytest.raises(SqlEngineError):
+            set_nested(doc, ["a", 5], 1)

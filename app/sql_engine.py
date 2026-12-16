@@ -29,15 +29,24 @@ boolean/NULL) or an arithmetic expression referencing other fields of the
 <cond> is a regular Cosmos DB WHERE predicate, forwarded into a real
 `SELECT * FROM <container> [<alias>] WHERE <cond>` query so any alias used
 in the WHERE clause resolves correctly.
+
+Cross-container subqueries
+--------------------------
+Cosmos DB can't run `x IN (SELECT ... FROM <other-container> ...)`. Before a
+statement runs, `resolve_subqueries` executes each such inner SELECT against
+its own container and replaces it with a literal list: `x IN ("a", "b")`.
+Native intra-document subqueries (`FROM t IN c.tags`, EXISTS, ARRAY) and
+correlated subqueries are not handled.
 """
 from __future__ import annotations
 
 import ast
 import copy
+import json
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from app.cosmos_backend import CosmosBackend
 
@@ -158,6 +167,157 @@ def _select_source(container: str, alias: Optional[str]) -> str:
     return f"{name} {alias}" if alias else name
 
 
+# ------------------------------------------------------------ subqueries --
+_IN_SUBQUERY_RE = re.compile(r"\b(NOT\s+)?IN\s*\(\s*SELECT\b", re.IGNORECASE)
+_FIRST_FROM_IN_RE = re.compile(r"\bFROM\s+[A-Za-z_][A-Za-z0-9_]*\s+IN\b", re.IGNORECASE)
+_FIRST_FROM_RE = re.compile(r"\bFROM\b", re.IGNORECASE)
+
+
+def _mask_strings(text: str) -> str:
+    """Blank out the contents of string literals (same length, quotes kept)."""
+    out = list(text)
+    quote: Optional[str] = None
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == "\\" and i + 1 < len(text):
+                out[i] = out[i + 1] = " "
+                i += 1
+            elif c == quote:
+                quote = None
+            else:
+                out[i] = " "
+        elif c in "'\"":
+            quote = c
+        i += 1
+    return "".join(out)
+
+
+def _matching_paren(masked: str, open_idx: int) -> int:
+    depth = 0
+    for i in range(open_idx, len(masked)):
+        if masked[i] == "(":
+            depth += 1
+        elif masked[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    raise SqlEngineError("Unbalanced parentheses in subquery.")
+
+
+_OPERAND_KEYWORDS = frozenset({
+    "NOT", "AND", "OR", "WHERE", "IN", "BETWEEN", "LIKE", "SELECT", "VALUE",
+    "FROM", "BY", "ON", "JOIN", "EXISTS",
+})
+
+
+def _operand_start(masked: str, end: int) -> int:
+    """Index where the operand that ends at `end` begins (path, indexes, FN(...)).
+
+    An identifier before a balanced `(...)` is a function name unless it is a
+    SQL keyword (e.g. `NOT(a.k)`, `AND(a.k)`), in which case the operand starts
+    at the `(`.
+    """
+    i = end
+    while i > 0 and masked[i - 1].isspace():
+        i -= 1
+    while i > 0:
+        c = masked[i - 1]
+        if c in ")]":
+            opener = "(" if c == ")" else "["
+            depth = 0
+            j = i - 1
+            while j >= 0:
+                if masked[j] == c:
+                    depth += 1
+                elif masked[j] == opener:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j -= 1
+            if j < 0:
+                break
+            if c == ")":
+                k = j
+                while k > 0 and (masked[k - 1].isalnum() or masked[k - 1] in "_$."):
+                    k -= 1
+                if masked[k:j].upper() in _OPERAND_KEYWORDS:
+                    i = j
+                    break
+            i = j
+        elif c.isalnum() or c in "_$.":
+            i -= 1
+        else:
+            break
+    return i
+
+
+def _subquery_values(backend: CosmosBackend, database: str, inner: str, ctx) -> list:
+    container, query_text = prepare_select_query(inner)
+    rows = backend.query_items(database, container, query_text, ctx=ctx)
+    values: list = []
+    seen: set[str] = set()
+    for row in rows:
+        if isinstance(row, dict):
+            if not row:
+                continue
+            if len(row) != 1:
+                raise SqlEngineError(
+                    "A subquery must project exactly one value; use SELECT VALUE <field> "
+                    "or select a single field."
+                )
+            row = next(iter(row.values()))
+        key = json.dumps(row, sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            values.append(row)
+    return values
+
+
+def resolve_subqueries(backend: CosmosBackend, database: str, text: str, ctx=None) -> str:
+    """Replace each `[NOT] IN (SELECT ...)` with a literal list of the inner results.
+
+    The inner SELECT runs against its own container; nested subqueries are
+    resolved innermost first. An empty result turns the whole predicate into
+    `false` (IN) or `IS_DEFINED(<operand>)` (NOT IN). The NOT IN form keeps
+    documents whose operand is undefined out, matching Cosmos semantics for a
+    non-empty list.
+    """
+    pos = 0
+    while True:
+        masked = _mask_strings(text)
+        m = _IN_SUBQUERY_RE.search(masked, pos)
+        if not m:
+            return text
+        open_idx = masked.index("(", m.start())
+        close_idx = _matching_paren(masked, open_idx)
+        body = text[open_idx + 1:close_idx]
+        masked_body = masked[open_idx + 1:close_idx]
+        from_m = _FIRST_FROM_RE.search(masked_body)
+        if from_m and _FIRST_FROM_IN_RE.match(masked_body, from_m.start()):
+            pos = close_idx + 1  # native intra-document subquery
+            continue
+        inner = resolve_subqueries(backend, database, body.strip(), ctx=ctx)
+        values = _subquery_values(backend, database, inner, ctx)
+        negated = bool(m.group(1))
+        if values:
+            literal = ", ".join(json.dumps(v) for v in values)
+            replacement = f"{'NOT ' if negated else ''}IN ({literal})"
+            start = m.start()
+        else:
+            start = _operand_start(masked, m.start())
+            operand = text[start:m.start()].strip()
+            if negated:
+                replacement = f"IS_DEFINED({operand})"
+            else:
+                replacement = "false"
+            if start > 0 and (masked[start - 1].isalnum() or masked[start - 1] in "_$"):
+                replacement = " " + replacement  # e.g. `AND(a.k)` -> `AND IS_DEFINED(...)`
+        text = text[:start] + replacement + text[close_idx + 1:]
+        pos = start + len(replacement)
+
+
 # ------------------------------------------------------------- tokenizing --
 def split_top_level(text: str, sep: str = ",") -> list[str]:
     """Split text on `sep` but not inside quotes or (), []."""
@@ -194,29 +354,64 @@ def split_top_level(text: str, sep: str = ",") -> list[str]:
 
 @dataclass
 class Assignment:
-    field_path: list[str]
+    field_path: list[Union[str, int]]
     expr: str
 
 
-def _strip_alias(field_path: list[str], alias: Optional[str]) -> list[str]:
+def _strip_alias(field_path: list, alias: Optional[str]) -> list:
     """Drop a leading table-alias segment (e.g. `d.period` -> `period` when alias is `d`)."""
-    if alias and len(field_path) > 1 and field_path[0].lower() == alias.lower():
+    first = field_path[0] if field_path else None
+    if alias and len(field_path) > 1 and isinstance(first, str) and first.lower() == alias.lower():
         return field_path[1:]
     return field_path
+
+
+_FIELD_HEAD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_FIELD_SEG_RE = re.compile(
+    r"""\.([A-Za-z_][A-Za-z0-9_]*)|\[(?:(\d+)|"([^"]*)"|'([^']*)')\]"""
+)
+
+
+def _parse_field_path(field_str: str) -> list[Union[str, int]]:
+    head = _FIELD_HEAD_RE.match(field_str)
+    if not head:
+        raise SqlEngineError(f"Invalid field name in SET clause: '{field_str}'")
+    path: list[Union[str, int]] = [head.group(0)]
+    pos = head.end()
+    while pos < len(field_str):
+        m = _FIELD_SEG_RE.match(field_str, pos)
+        if not m:
+            raise SqlEngineError(f"Invalid field name in SET clause: '{field_str}'")
+        if m.group(1) is not None:
+            path.append(m.group(1))
+        elif m.group(2) is not None:
+            path.append(int(m.group(2)))
+        else:
+            path.append(m.group(3) if m.group(3) is not None else m.group(4))
+        pos = m.end()
+    return path
+
+
+def _split_assignment(part: str) -> tuple[str, str]:
+    """Split `field = expr` on the first `=` outside quotes."""
+    quote: Optional[str] = None
+    for i, ch in enumerate(part):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "=":
+            return part[:i], part[i + 1:]
+    raise SqlEngineError(f"Invalid SET clause fragment (expected field = expr): '{part}'")
 
 
 def parse_set_clause(set_clause: str, alias: Optional[str] = None) -> list[Assignment]:
     assignments = []
     for part in split_top_level(set_clause, ","):
-        if "=" not in part:
-            raise SqlEngineError(f"Invalid SET clause fragment (expected field = expr): '{part}'")
-        field_str, expr_str = part.split("=", 1)
-        field_str = field_str.strip()
-        expr_str = expr_str.strip()
-        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$", field_str):
-            raise SqlEngineError(f"Invalid field name in SET clause: '{field_str}'")
-        field_path = _strip_alias(field_str.split("."), alias)
-        assignments.append(Assignment(field_path=field_path, expr=expr_str))
+        field_str, expr_str = _split_assignment(part)
+        field_path = _strip_alias(_parse_field_path(field_str.strip()), alias)
+        assignments.append(Assignment(field_path=field_path, expr=expr_str.strip()))
     if not assignments:
         raise SqlEngineError("SET clause must contain at least one assignment.")
     return assignments
@@ -270,11 +465,23 @@ _ALLOWED_BINOPS = {
 }
 
 
-def _dotted_path(node: ast.AST) -> list[str]:
-    parts: list[str] = []
-    while isinstance(node, ast.Attribute):
-        parts.insert(0, node.attr)
-        node = node.value
+def _dotted_path(node: ast.AST) -> list[Union[str, int]]:
+    parts: list[Union[str, int]] = []
+    while True:
+        if isinstance(node, ast.Attribute):
+            parts.insert(0, node.attr)
+            node = node.value
+        elif isinstance(node, ast.Subscript):
+            idx = node.slice
+            if not (isinstance(idx, ast.Constant) and isinstance(idx.value, (str, int))
+                    and not isinstance(idx.value, bool)):
+                raise SqlEngineError("Unsupported index in expression (use a constant int or string).")
+            if isinstance(idx.value, int) and idx.value < 0:
+                raise SqlEngineError("Negative array index is not supported.")
+            parts.insert(0, idx.value)
+            node = node.value
+        else:
+            break
     if isinstance(node, ast.Name):
         parts.insert(0, node.id)
     else:
@@ -282,22 +489,42 @@ def _dotted_path(node: ast.AST) -> list[str]:
     return parts
 
 
-def get_nested(doc: dict, path: list[str]) -> Any:
+def get_nested(doc: dict, path: list[Union[str, int]]) -> Any:
     value: Any = doc
     for key in path:
-        if not isinstance(value, dict) or key not in value:
+        if isinstance(key, int):
+            if not isinstance(value, list) or not 0 <= key < len(value):
+                return None
+        elif not isinstance(value, dict) or key not in value:
             return None
         value = value[key]
     return value
 
 
-def set_nested(doc: dict, path: list[str], value: Any) -> None:
-    node = doc
-    for key in path[:-1]:
-        if key not in node or not isinstance(node[key], dict):
-            node[key] = {}
+def _path_text(path: list[Union[str, int]]) -> str:
+    return "".join(f"[{k}]" if isinstance(k, int) else (f".{k}" if i else str(k)) for i, k in enumerate(path))
+
+
+def set_nested(doc: dict, path: list[Union[str, int]], value: Any) -> None:
+    node: Any = doc
+    for i, key in enumerate(path):
+        last = i == len(path) - 1
+        if isinstance(key, int):
+            if not isinstance(node, list) or not 0 <= key < len(node):
+                doc_id = doc.get("id") if isinstance(doc, dict) else None
+                where = f" in document '{doc_id}'" if doc_id is not None else ""
+                raise SqlEngineError(
+                    f"Cannot set '{_path_text(path)}': array element [{key}] does not exist{where}. "
+                    "Add a WHERE filter such as ARRAY_LENGTH(d.parts) > 0."
+                )
+        if last:
+            node[key] = value
+            return
+        if isinstance(key, str):
+            want = list if isinstance(path[i + 1], int) else dict
+            if key not in node or not isinstance(node[key], want):
+                node[key] = {} if want is dict else None
         node = node[key]
-    node[path[-1]] = value
 
 
 def evaluate_expression(expr: str, doc: dict, alias: Optional[str] = None) -> Any:
@@ -321,7 +548,7 @@ def _eval_node(node: ast.AST, doc: dict, alias: Optional[str] = None) -> Any:
         if upper == "FALSE":
             return False
         return get_nested(doc, [node.id])
-    if isinstance(node, ast.Attribute):
+    if isinstance(node, (ast.Attribute, ast.Subscript)):
         return get_nested(doc, _strip_alias(_dotted_path(node), alias))
     if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_BINOPS:
         left = _eval_node(node.left, doc, alias)

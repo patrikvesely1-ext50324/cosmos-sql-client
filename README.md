@@ -50,8 +50,25 @@ DELETE FROM Orders WHERE Orders.status = 'cancelled'
 - `SET field = expr`: `expr` is a constant or an arithmetic expression
   (`+ - * / %`) built only from fields of the same document being
   updated. Literals: strings, numbers, `NULL`, `TRUE`, `FALSE`. Nested
-  fields use dot paths, e.g. `address.city`.
+  fields use dot paths, e.g. `address.city`. Targets and expressions may
+  also use array indexes and quoted keys, e.g.
+  `SET d.parts[0].metadataVersion = "0.0.1"`, `d.meta["v-1"]`,
+  `total = d.items[0].price * 2`. Indexes must be non-negative integers.
+  Assigning into an array element that doesn't exist is an error (no
+  documents are written); filter first, e.g. `WHERE ARRAY_LENGTH(d.parts) > 0`.
 - `WHERE` is a regular Cosmos DB SQL predicate, forwarded as-is.
+- Subqueries across containers: `x [NOT] IN (SELECT ... FROM <container> ...)`
+  works in SELECT, UPDATE and DELETE, e.g.
+  `SELECT d.* FROM documents d WHERE d.id IN (SELECT c.docId FROM document c WHERE c._type = "part")`.
+  The client runs the inner query first, against its own container in the
+  same database, and inlines the results as `IN ("a", "b", ...)`. The inner
+  query must return one value per row (a single field or `SELECT VALUE`).
+  Duplicates are removed and rows without the field are skipped. Nesting
+  works. If the inner query returns nothing, `x IN (...)` becomes `false` and
+  `x NOT IN (...)` becomes `IS_DEFINED(x)`. Correlated subqueries (that
+  reference the outer alias) aren't supported. Native document subqueries
+  (`FROM t IN c.tags`, `EXISTS(...)`, `ARRAY(...)`) still go to Cosmos as-is.
+  A very large inner result can exceed Cosmos DB's maximum query size.
 - Container names that aren't plain identifiers (e.g. contain a hyphen,
   like `document-type`) can't be used as a field prefix in `WHERE`/`SET` -
   declare an alias instead, e.g. `UPDATE document-type d SET status = 'x'

@@ -11,7 +11,9 @@ Desktop SQL client for Azure Cosmos DB (SQL API), built with PySide6. See
   `cosmos-sql-client` GUI script); `app/__main__.py` enables `python -m app`
 - `app/app_context.py` — app-wide state/singletons
 - `app/cosmos_backend.py` — Cosmos DB SDK wrapper (queries, point ops)
-- `app/sql_engine.py` — parses/executes the custom SELECT/UPDATE/DELETE syntax
+- `app/sql_engine.py` — parses/executes the custom SELECT/UPDATE/DELETE syntax;
+  `resolve_subqueries` inlines cross-container `IN (SELECT ...)` results
+  (called first in `WorksheetTab._plan`)
 - `app/storage.py` — connection/worksheet persistence (JSON + keyring)
 - `app/worker.py` — `Worker` runs `fn(ctx, *args)` on a daemon thread and
   delivers results through queued Qt signals. `ctx` (`TaskContext`)

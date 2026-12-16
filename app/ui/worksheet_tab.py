@@ -301,8 +301,20 @@ class WorksheetTab(QWidget):
             self.busy_changed.emit(busy)
 
     def cancel(self) -> None:
-        if self._worker is not None:
-            self._worker.cancel()
+        worker = self._worker
+        if worker is None:
+            return
+        worker.cancel()
+        if self._kind != "plan":
+            return  # writes stop cooperatively after the current item, so the applied count stays accurate
+        # Read-only: release the UI now; a blocking SDK call may run on, but its result is ignored.
+        try:
+            stats = self._stats_so_far(worker)
+            self._finish()
+            self.results.set_stats(stats)
+            self.results.set_status(f"Cancelled · {stats.summary()}")
+        except Exception:  # noqa: BLE001
+            self._fail("could not report cancellation")
 
     def shutdown(self) -> None:
         if self._closed:

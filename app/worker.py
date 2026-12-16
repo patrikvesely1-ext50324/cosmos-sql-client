@@ -73,7 +73,7 @@ class Worker(QObject):
         self.args = args
         self.kwargs = kwargs
         self.ctx = TaskContext()
-        self.ctx._progress_cb = self.progress.emit
+        self.ctx._progress_cb = lambda stats: self._emit(self.progress, stats)
         self._started = False
         self.done.connect(self._release)
 
@@ -94,6 +94,13 @@ class Worker(QObject):
     def is_cancelled(self) -> bool:
         return self.ctx.cancelled
 
+    def _emit(self, signal, *args) -> None:
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            # The QObject is gone (e.g. app shutting down); nobody is listening anymore.
+            pass
+
     def _run(self) -> None:
         try:
             try:
@@ -101,17 +108,17 @@ class Worker(QObject):
             finally:
                 self.ctx.stats.finish()
         except Cancelled:
-            self.cancelled.emit()
+            self._emit(self.cancelled)
         except Exception as e:  # noqa: BLE001 - surfaced to the UI thread
             if self.ctx.cancelled:
-                self.cancelled.emit()
+                self._emit(self.cancelled)
             else:
-                self.finished_err.emit(format_error(e))
+                self._emit(self.finished_err, format_error(e))
         else:
             # A function that returns normally after cancel (e.g. partial apply) still delivers its result.
-            self.finished_ok.emit(result)
+            self._emit(self.finished_ok, result)
         finally:
-            self.done.emit()
+            self._emit(self.done)
 
     @Slot()
     def _release(self) -> None:

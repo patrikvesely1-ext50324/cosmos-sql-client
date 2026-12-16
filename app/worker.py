@@ -57,6 +57,7 @@ class Worker(QObject):
     """Runs `fn(ctx, *args, **kwargs)` on a daemon thread.
 
     Exactly one of finished_ok / finished_err / cancelled is emitted, then `done`.
+    `cancelled` is emitted when fn raises (Cancelled or anything) after cancel was requested.
     `progress` carries QueryStats snapshots reported via ctx.report_progress().
     """
 
@@ -107,10 +108,8 @@ class Worker(QObject):
             else:
                 self.finished_err.emit(format_error(e))
         else:
-            if self.ctx.cancelled:
-                self.cancelled.emit()
-            else:
-                self.finished_ok.emit(result)
+            # A function that returns normally after cancel (e.g. partial apply) still delivers its result.
+            self.finished_ok.emit(result)
         finally:
             self.done.emit()
 

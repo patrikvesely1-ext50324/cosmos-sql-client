@@ -8,6 +8,7 @@ from app.sql_engine import (
     SqlEngineError,
     StatementType,
     apply_delete,
+    UpdatePlanRow,
     apply_update,
     detect_statement_type,
     evaluate_expression,
@@ -316,18 +317,19 @@ class FakeBackend:
         self.replaced: list[dict] = []
         self.deleted: list[tuple] = []
 
-    def query_items(self, database, container, query_text, parameters=None, max_items=None):
+    def query_items(self, database, container, query_text, parameters=None, max_items=None, ctx=None):
         self.queries.append(query_text)
         return self.docs
 
-    def get_partition_key_paths(self, database, container):
+    def get_partition_key_paths(self, database, container, ctx=None):
         return self.pk_paths
 
-    def replace_item(self, database, container, item):
+    def replace_item(self, database, container, item, ctx=None, etag=None):
+        self.etags = getattr(self, 'etags', []) + [etag]
         self.replaced.append(item)
         return item
 
-    def delete_item(self, database, container, item_id, partition_key):
+    def delete_item(self, database, container, item_id, partition_key, ctx=None):
         self.deleted.append((item_id, partition_key))
 
 
@@ -402,3 +404,35 @@ def test_statement_at_cursor():
     # cursor on the blank line falls back to the preceding statement
     assert statement_at_cursor(t, t.index("\n\n") + 1) == "SELECT * FROM b\nWHERE x = 'a;b'"
     assert statement_at_cursor("  \n", 1) == ""
+
+
+class TestApplyCancellationAndEtag:
+    class Ctx:
+        def __init__(self, cancel_after):
+            self.cancel_after, self.progress = cancel_after, 0
+
+        @property
+        def cancelled(self):
+            return self.progress >= self.cancel_after
+
+        def report_progress(self):
+            self.progress += 1
+
+    def test_apply_update_passes_etag(self):
+        backend = FakeBackend([])
+        rows = [UpdatePlanRow(old_doc={"id": "1", "_etag": "e1"}, new_doc={"id": "1"}),
+                UpdatePlanRow(old_doc={"id": "2"}, new_doc={"id": "2"})]
+        assert apply_update(backend, "db", "c", rows) == 2
+        assert backend.etags == ["e1", None]
+
+    def test_apply_update_stops_on_cancel(self):
+        backend = FakeBackend([])
+        rows = [UpdatePlanRow(old_doc={"id": str(i)}, new_doc={"id": str(i)}) for i in range(5)]
+        assert apply_update(backend, "db", "c", rows, ctx=self.Ctx(2)) == 2
+        assert len(backend.replaced) == 2
+
+    def test_apply_delete_stops_on_cancel(self):
+        backend = FakeBackend([], pk_paths=["id"])
+        docs = [{"id": str(i)} for i in range(5)]
+        assert apply_delete(backend, "db", "c", docs, ctx=self.Ctx(3)) == 3
+        assert len(backend.deleted) == 3

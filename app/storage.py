@@ -8,17 +8,72 @@ to disk in plaintext.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import platform
+import tempfile
 import uuid
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional, TypeVar
 
 import keyring
+from keyring.errors import KeyringError
 
 APP_NAME = "CosmosSqlClient"
 KEYRING_SERVICE = "CosmosSqlClient"
+
+logger = logging.getLogger(__name__)
+T = TypeVar("T")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` via a temp file in the same dir, then ``os.replace``."""
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _load_entries(path: Path, parse: Callable[[dict], T]) -> list[T]:
+    """Load a JSON list of entries, skipping bad ones.
+
+    A file that is not valid JSON or not a list is moved aside to
+    ``<name>.corrupt-<timestamp>`` and treated as empty.
+    """
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            raise ValueError("top-level JSON value is not a list")
+    except (OSError, ValueError) as exc:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        backup = path.with_name(f"{path.name}.corrupt-{stamp}")
+        logger.warning("Could not read %s (%s); moving it to %s", path, exc, backup)
+        try:
+            path.rename(backup)
+        except OSError:
+            logger.exception("Could not move corrupt file %s aside", path)
+        return []
+
+    entries: list[T] = []
+    for index, item in enumerate(data):
+        try:
+            entries.append(parse(item))
+        except (KeyError, TypeError, AttributeError) as exc:
+            logger.warning("Skipping invalid entry #%d in %s: %r", index, path, exc)
+    return entries
 
 
 def app_data_dir() -> Path:
@@ -95,14 +150,11 @@ class Storage:
 
     # ---------------------------------------------------------- connections
     def load_connections(self) -> list[Connection]:
-        if not self.connections_file.exists():
-            return []
-        data = json.loads(self.connections_file.read_text(encoding="utf-8"))
-        return [Connection.from_dict(d) for d in data]
+        return _load_entries(self.connections_file, Connection.from_dict)
 
     def save_connections(self, connections: list[Connection]) -> None:
         data = [c.to_dict() for c in connections]
-        self.connections_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        _atomic_write_text(self.connections_file, json.dumps(data, indent=2))
 
     def add_or_update_connection(self, conn: Connection, key: Optional[str]) -> None:
         conns = self.load_connections()
@@ -114,18 +166,27 @@ class Storage:
             conns.append(conn)
         self.save_connections(conns)
         if key:
-            keyring.set_password(KEYRING_SERVICE, conn.id, key)
+            try:
+                keyring.set_password(KEYRING_SERVICE, conn.id, key)
+            except KeyringError as exc:
+                raise RuntimeError(
+                    f"Could not store the account key in the OS keyring: {exc}"
+                ) from exc
 
     def delete_connection(self, conn_id: str) -> None:
         conns = [c for c in self.load_connections() if c.id != conn_id]
         self.save_connections(conns)
         try:
             keyring.delete_password(KEYRING_SERVICE, conn_id)
-        except keyring.errors.PasswordDeleteError:
-            pass
+        except KeyringError as exc:
+            logger.debug("No keyring entry removed for connection %s: %s", conn_id, exc)
 
     def get_key(self, conn_id: str) -> Optional[str]:
-        return keyring.get_password(KEYRING_SERVICE, conn_id)
+        try:
+            return keyring.get_password(KEYRING_SERVICE, conn_id)
+        except KeyringError:
+            logger.exception("Could not read account key for connection %s from keyring", conn_id)
+            return None
 
     @staticmethod
     def new_connection_id() -> str:
@@ -133,14 +194,11 @@ class Storage:
 
     # ----------------------------------------------------------- worksheets
     def load_worksheets(self) -> list[Worksheet]:
-        if not self.worksheets_index_file.exists():
-            return []
-        data = json.loads(self.worksheets_index_file.read_text(encoding="utf-8"))
-        return [Worksheet.from_dict(d) for d in data]
+        return _load_entries(self.worksheets_index_file, Worksheet.from_dict)
 
     def _save_worksheets_index(self, worksheets: list[Worksheet]) -> None:
         data = [w.to_dict() for w in worksheets]
-        self.worksheets_index_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        _atomic_write_text(self.worksheets_index_file, json.dumps(data, indent=2))
 
     def read_worksheet_text(self, ws: Worksheet) -> str:
         path = self.worksheets_dir / ws.filename
@@ -150,8 +208,7 @@ class Storage:
 
     def save_worksheet(self, ws: Worksheet, text: str) -> None:
         ws.updated_at = datetime.now(timezone.utc).isoformat()
-        path = self.worksheets_dir / ws.filename
-        path.write_text(text, encoding="utf-8")
+        _atomic_write_text(self.worksheets_dir / ws.filename, text)
         worksheets = self.load_worksheets()
         for i, w in enumerate(worksheets):
             if w.id == ws.id:

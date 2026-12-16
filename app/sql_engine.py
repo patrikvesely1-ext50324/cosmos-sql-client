@@ -348,11 +348,11 @@ class UpdatePlanRow:
     new_doc: dict
 
 
-def plan_update(backend: CosmosBackend, database: str, parsed: ParsedUpdate) -> list[UpdatePlanRow]:
+def plan_update(backend: CosmosBackend, database: str, parsed: ParsedUpdate, ctx=None) -> list[UpdatePlanRow]:
     select_query = f"SELECT * FROM {_select_source(parsed.container, parsed.alias)}"
     if parsed.where:
         select_query += f" WHERE {parsed.where}"
-    docs = backend.query_items(database, parsed.container, select_query)
+    docs = backend.query_items(database, parsed.container, select_query, ctx=ctx)
     rows = []
     for doc in docs:
         new_doc = copy.deepcopy(doc)
@@ -363,26 +363,34 @@ def plan_update(backend: CosmosBackend, database: str, parsed: ParsedUpdate) -> 
     return rows
 
 
-def apply_update(backend: CosmosBackend, database: str, container: str, rows: list[UpdatePlanRow]) -> int:
+def apply_update(backend: CosmosBackend, database: str, container: str, rows: list[UpdatePlanRow], ctx=None) -> int:
     count = 0
     for row in rows:
-        backend.replace_item(database, container, row.new_doc)
+        if ctx and ctx.cancelled:
+            break
+        backend.replace_item(database, container, row.new_doc, ctx=ctx, etag=row.old_doc.get("_etag"))
         count += 1
+        if ctx:
+            ctx.report_progress()
     return count
 
 
-def plan_delete(backend: CosmosBackend, database: str, parsed: ParsedDelete) -> list[dict]:
+def plan_delete(backend: CosmosBackend, database: str, parsed: ParsedDelete, ctx=None) -> list[dict]:
     select_query = f"SELECT * FROM {_select_source(parsed.container, parsed.alias)}"
     if parsed.where:
         select_query += f" WHERE {parsed.where}"
-    return backend.query_items(database, parsed.container, select_query)
+    return backend.query_items(database, parsed.container, select_query, ctx=ctx)
 
 
-def apply_delete(backend: CosmosBackend, database: str, container: str, docs: list[dict]) -> int:
-    pk_paths = backend.get_partition_key_paths(database, container)
+def apply_delete(backend: CosmosBackend, database: str, container: str, docs: list[dict], ctx=None) -> int:
+    pk_paths = backend.get_partition_key_paths(database, container, ctx=ctx)
     count = 0
     for doc in docs:
+        if ctx and ctx.cancelled:
+            break
         pk_value = extract_partition_key_value(doc, pk_paths)
-        backend.delete_item(database, container, doc["id"], pk_value)
+        backend.delete_item(database, container, doc["id"], pk_value, ctx=ctx)
         count += 1
+        if ctx:
+            ctx.report_progress()
     return count

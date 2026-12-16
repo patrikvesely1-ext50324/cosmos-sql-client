@@ -4,8 +4,11 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+from azure.core import MatchConditions
 
 from app.cosmos_backend import CosmosBackend
+from app.query_stats import QueryStats
+from app.worker import Cancelled
 
 
 @pytest.fixture
@@ -58,55 +61,127 @@ class TestGetPartitionKeyPaths:
         assert backend.get_partition_key_paths("db", "cont") == []
 
 
+class FakeCtx:
+    def __init__(self, cancel_after_pages=None):
+        self.stats = QueryStats()
+        self.cancel_after_pages = cancel_after_pages
+        self.progress = 0
+
+    def report_progress(self):
+        self.progress += 1
+
+    def check_cancelled(self):
+        if self.cancel_after_pages is not None and self.progress >= self.cancel_after_pages:
+            raise Cancelled()
+
+
+def _paged(pages, charge="2.5"):
+    """Fake query_items: each page fetch fires response_hook like the SDK does."""
+    calls = {"n": 0}
+
+    def query_items(**kwargs):
+        hook = kwargs["response_hook"]
+
+        def gen():
+            for page in pages:
+                calls["n"] += 1
+                hook({"x-ms-request-charge": charge}, page)
+                yield iter(page)
+
+        m = MagicMock()
+        m.by_page.return_value = gen()
+        return m
+
+    return query_items, calls
+
+
 class TestQueryItems:
-    def _stub_container(self, backend, items):
+    def _stub_container(self, backend, pages):
         cont_client = MagicMock()
-        cont_client.query_items.return_value = iter(items)
+        cont_client.query_items.side_effect, calls = _paged(pages)
+        db_client = MagicMock()
+        db_client.get_container_client.return_value = cont_client
+        backend.client.get_database_client.return_value = db_client
+        return cont_client, calls
+
+    def test_returns_all_items(self, backend):
+        self._stub_container(backend, [[{"id": "1"}], [{"id": "2"}]])
+        assert backend.query_items("db", "cont", "SELECT * FROM c") == [{"id": "1"}, {"id": "2"}]
+
+    def test_respects_max_items_and_stops_fetching(self, backend):
+        _, calls = self._stub_container(backend, [[{"id": "1"}, {"id": "2"}], [{"id": "3"}], [{"id": "4"}]])
+        ctx = FakeCtx()
+        result = backend.query_items("db", "cont", "SELECT * FROM c", max_items=2, ctx=ctx)
+        assert result == [{"id": "1"}, {"id": "2"}]
+        assert calls["n"] == 1
+        assert ctx.stats.documents_read == 2
+
+    def test_passes_query_text_and_parameters(self, backend):
+        cont_client, _ = self._stub_container(backend, [])
+        params = [{"name": "@x", "value": 1}]
+        backend.query_items("db", "cont", "SELECT * FROM c WHERE c.x = @x", parameters=params)
+        kwargs = cont_client.query_items.call_args.kwargs
+        assert kwargs["query"] == "SELECT * FROM c WHERE c.x = @x"
+        assert kwargs["parameters"] == params
+        assert kwargs["enable_cross_partition_query"] is True
+        assert kwargs["populate_query_metrics"] is True
+
+    def test_stats_accumulate_per_page(self, backend):
+        self._stub_container(backend, [[{"id": "1"}, {"id": "2"}], [{"id": "3"}]])
+        ctx = FakeCtx()
+        backend.query_items("db", "cont", "SELECT * FROM c", ctx=ctx)
+        assert ctx.stats.round_trips == 2
+        assert ctx.stats.documents_read == 3
+        assert ctx.stats.request_charge == pytest.approx(5.0)
+        assert ctx.progress == 2
+
+    def test_cancel_between_pages(self, backend):
+        _, calls = self._stub_container(backend, [[{"id": "1"}], [{"id": "2"}], [{"id": "3"}]])
+        ctx = FakeCtx(cancel_after_pages=1)
+        with pytest.raises(Cancelled):
+            backend.query_items("db", "cont", "SELECT * FROM c", ctx=ctx)
+        assert calls["n"] == 1
+
+
+class TestPointOps:
+    def _cont(self, backend, **hook_headers):
+        cont_client = MagicMock()
+
+        def fire(**kwargs):
+            kwargs["response_hook"]({"x-ms-request-charge": "1.5"}, None)
+            return {"id": "1"}
+
+        for name in ("read_item", "replace_item", "delete_item", "read"):
+            getattr(cont_client, name).side_effect = fire
         db_client = MagicMock()
         db_client.get_container_client.return_value = cont_client
         backend.client.get_database_client.return_value = db_client
         return cont_client
 
-    def test_returns_all_items(self, backend):
-        self._stub_container(backend, [{"id": "1"}, {"id": "2"}])
-        result = backend.query_items("db", "cont", "SELECT * FROM c")
-        assert result == [{"id": "1"}, {"id": "2"}]
+    def test_replace_without_etag(self, backend):
+        cont = self._cont(backend)
+        ctx = FakeCtx()
+        backend.replace_item("db", "c", {"id": "1"}, ctx=ctx)
+        kwargs = cont.replace_item.call_args.kwargs
+        assert "etag" not in kwargs and "match_condition" not in kwargs
+        assert ctx.stats.documents_written == 1
+        assert ctx.stats.request_charge == 1.5
 
-    def test_respects_max_items(self, backend):
-        self._stub_container(backend, [{"id": "1"}, {"id": "2"}, {"id": "3"}])
-        result = backend.query_items("db", "cont", "SELECT * FROM c", max_items=2)
-        assert result == [{"id": "1"}, {"id": "2"}]
+    def test_replace_with_etag_uses_if_not_modified(self, backend):
+        cont = self._cont(backend)
+        backend.replace_item("db", "c", {"id": "1"}, etag="e1")
+        kwargs = cont.replace_item.call_args.kwargs
+        assert kwargs["etag"] == "e1"
+        assert kwargs["match_condition"] == MatchConditions.IfNotModified
 
-    def test_passes_query_text_and_parameters(self, backend):
-        cont_client = self._stub_container(backend, [])
-        params = [{"name": "@x", "value": 1}]
-        backend.query_items("db", "cont", "SELECT * FROM c WHERE c.x = @x", parameters=params)
-        cont_client.query_items.assert_called_once_with(
-            query="SELECT * FROM c WHERE c.x = @x",
-            parameters=params,
-            enable_cross_partition_query=True,
-        )
-
-
-class TestReplaceItem:
-    def test_calls_replace_with_item_id(self, backend):
-        cont_client = MagicMock()
-        db_client = MagicMock()
-        db_client.get_container_client.return_value = cont_client
-        backend.client.get_database_client.return_value = db_client
-        item = {"id": "1", "value": 2}
-        backend.replace_item("db", "cont", item)
-        cont_client.replace_item.assert_called_once_with(item="1", body=item)
-
-
-class TestDeleteItem:
-    def test_calls_delete_with_id_and_partition_key(self, backend):
-        cont_client = MagicMock()
-        db_client = MagicMock()
-        db_client.get_container_client.return_value = cont_client
-        backend.client.get_database_client.return_value = db_client
-        backend.delete_item("db", "cont", "1", "partition-value")
-        cont_client.delete_item.assert_called_once_with(item="1", partition_key="partition-value")
+    def test_read_delete_and_pk_paths_record_stats(self, backend):
+        self._cont(backend)
+        ctx = FakeCtx()
+        backend.read_item("db", "c", "1", "pk", ctx=ctx)
+        backend.delete_item("db", "c", "1", "pk", ctx=ctx)
+        backend.get_partition_key_paths("db", "c", ctx=ctx)
+        s = ctx.stats
+        assert (s.round_trips, s.documents_read, s.documents_deleted) == (3, 1, 1)
 
 
 class TestConnection:

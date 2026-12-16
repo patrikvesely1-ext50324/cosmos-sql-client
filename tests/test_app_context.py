@@ -91,3 +91,28 @@ class TestGetBackend:
         storage = make_storage(connections=[])
         ctx = AppContext(storage)
         ctx.invalidate_backend("missing")  # should not raise
+
+
+class TestGetBackendThreadSafety:
+    def test_concurrent_calls_create_one_client(self):
+        import threading
+        import time
+
+        conn = Connection(id="1", name="T", endpoint="https://x")
+        ctx = AppContext(make_storage(connections=[conn], keys={"1": "k"}))
+        created = []
+
+        def slow_backend(endpoint, key):
+            created.append(1)
+            time.sleep(0.05)
+            return MagicMock()
+
+        results = []
+        with patch("app.app_context.CosmosBackend", side_effect=slow_backend):
+            threads = [threading.Thread(target=lambda: results.append(ctx.get_backend("1"))) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        assert len(created) == 1
+        assert len({id(r) for r in results}) == 1
